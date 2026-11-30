@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -16,10 +15,7 @@ from zipfile import ZipFile, BadZipFile
 
 APP = Path(__file__).resolve().parent
 SERVICE = Path(tempfile.gettempdir()) / 'winpm_cloud_pilot'
-MAX_UPLOAD = 200 * 1024 * 1024
-MAX_EXPANDED = 300 * 1024 * 1024
-MAX_MEMBER = 40 * 1024 * 1024
-MAX_REPORTS = 250
+DISK_RESERVE = 256 * 1024 * 1024
 MAX_ENTRIES = 10000
 JOB_TIMEOUT = 1800
 
@@ -91,9 +87,9 @@ def safe_member(name):
     name = name.replace('\\', '/')
     path = PurePosixPath(name)
     if path.is_absolute() or '..' in path.parts or any(':' in p for p in path.parts):
-        raise ValueError(f'Unsafe path in ZIP: {name}')
+        raise ValueError(f'Unsafe uploaded path: {name}')
     if not path.parts or len(name) > 700:
-        raise ValueError('Invalid path in ZIP.')
+        raise ValueError('Invalid uploaded folder path.')
     return path
 
 
@@ -108,80 +104,60 @@ def validate_xlsx(path):
         raise ValueError(f'Invalid XLSX workbook: {path.name}') from error
 
 
-def prepare_uploads(root, uploads):
-    """Read archive file handles; preserve year/month folders, never execute uploads."""
+def prepare_folder_uploads(root, uploads):
+    """Copy browser directory uploads with their relative year/month paths."""
     from inventory import identify_report, excluded_folder, inventory_reports
+    root = Path(root)
     if not uploads:
-        raise ValueError('Choose a ZIP containing the raw Tabular Reports.')
+        raise ValueError('Select the full raw WinPM folder.')
     touch(root)
     candidate = Path(tempfile.mkdtemp(prefix='incoming_', dir=root))
-    names = {}
-    total_expanded = total_compressed = entries_seen = 0
+    names = set()
     copied = ignored = 0
     try:
         for upload in uploads:
+            rel = safe_member(upload.name)
+            if any(excluded_folder(p) or p.startswith('.') or p == '__MACOSX' for p in rel.parts[:-1]):
+                ignored += 1
+                continue
+            if rel.name.startswith('~$') or identify_report(rel.name) is None:
+                ignored += 1
+                continue
+            if rel.suffix.lower() not in {'.xls', '.xlsx', '.pdf'}:
+                raise ValueError(f'Unsupported Tabular Report type: {rel.name}')
+            canonical = str(rel).casefold()
+            if canonical in names:
+                raise ValueError(f'Duplicate uploaded path: {rel}')
+            names.add(canonical)
             upload.seek(0, 2)
-            total_compressed += upload.tell()
+            size = upload.tell()
             upload.seek(0)
-            if total_compressed > MAX_UPLOAD:
-                raise ValueError('Combined ZIP uploads exceed 200 MB. Upload one reporting year and boundary months.')
-            try:
-                archive = ZipFile(upload)
-            except BadZipFile as error:
-                raise ValueError('Upload a valid ZIP of raw reports, not the Windows application ZIP.') from error
-            with archive:
-                entries = archive.infolist()
-                entries_seen += len(entries)
-                if entries_seen > MAX_ENTRIES:
-                    raise ValueError('Too many ZIP entries. Include only raw reports for the requested year.')
-                for info in entries:
-                    rel = safe_member(info.filename)
-                    if info.is_dir():
-                        continue
-                    total_expanded += info.file_size
-                    if total_expanded > MAX_EXPANDED:
-                        raise ValueError('ZIP contents exceed the 300 MB decompressed limit.')
-                    if stat.S_ISLNK(info.external_attr >> 16) or info.flag_bits & 1:
-                        raise ValueError('Links and encrypted ZIP entries are not supported.')
-                    if any(excluded_folder(p) or p.startswith('.') or p == '__MACOSX' for p in rel.parts[:-1]):
-                        ignored += 1
-                        continue
-                    if rel.name.startswith('~$') or identify_report(rel.name) is None:
-                        ignored += 1
-                        continue
-                    # Preserve PDF evidence so the pipeline detects PDF-only months.
-                    if rel.suffix.lower() not in {'.xls', '.xlsx', '.pdf'}:
-                        raise ValueError(f'Unsupported Tabular Report type: {rel.name}')
-                    if info.file_size > MAX_MEMBER:
-                        raise ValueError(f'Report exceeds the 40 MB limit: {rel.name}')
-                    if copied >= MAX_REPORTS:
-                        raise ValueError('Too many report files. Upload one year with its boundary months.')
-                    destination = candidate.joinpath(*rel.parts)
-                    canonical = str(rel).casefold()
-                    if canonical in names:
-                        raise ValueError(f'Duplicate path across uploaded ZIPs: {rel}. Upload each source once.')
-                    names[canonical] = destination
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    with archive.open(info) as source, destination.open('xb') as target:
-                        shutil.copyfileobj(source, target, length=1024 * 1024)
-                    if destination.suffix.lower() == '.xlsx':
-                        validate_xlsx(destination)
-                    copied += 1
+            if size > shutil.disk_usage(root).free - DISK_RESERVE:
+                raise ValueError('The server has insufficient free space for this folder. No dataset was loaded.')
+            destination = candidate.joinpath(*rel.parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open('xb') as target:
+                while chunk := upload.read(1024 * 1024):
+                    if len(chunk) > shutil.disk_usage(root).free - DISK_RESERVE:
+                        raise ValueError('The server has insufficient free space. No dataset was loaded.')
+                    target.write(chunk)
+            if destination.suffix.lower() == '.xlsx':
+                validate_xlsx(destination)
+            copied += 1
         records = inventory_reports(root=candidate, include_unsupported=True)
         if not records:
-            raise ValueError('No raw Tabular Reports found. Upload raw-data ZIPs, not the Windows app ZIP.')
+            raise ValueError('No raw Tabular Reports found in the selected folder.')
         issues = [r for r in records if r['issues'] and r['extension'] != '.pdf']
         if issues:
             raise ValueError('\n'.join(f"{r['relative_path']}: {'; '.join(r['issues'])}" for r in issues[:12]))
         readable = [r for r in records if r['extension'] in {'.xls', '.xlsx'} and not r['issues']]
         years = sorted({r['year'] for r in readable if r['year'] is not None})
         if not years:
-            raise ValueError('No identified Excel sources found. Keep report folders such as 2026-01 inside the ZIP.')
+            raise ValueError('No identified Excel sources found. Preserve month folders such as 2026-01.')
         raw = root / 'raw'
         if raw.exists():
-            raise ValueError('A dataset is already loaded. Clear this session before uploading a different dataset.')
+            raise ValueError('A dataset is already loaded. Clear this session before selecting another folder.')
         candidate.rename(raw)
-        # Re-inventory after the directory move; do not keep stale candidate paths.
         records = inventory_reports(root=raw, include_unsupported=True)
         return {'years': years, 'records': [
             {k: r[k] for k in ['relative_path', 'year', 'month', 'report_type', 'extension', 'issues']}

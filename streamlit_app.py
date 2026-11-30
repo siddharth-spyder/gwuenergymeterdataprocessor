@@ -4,7 +4,7 @@ import json
 import streamlit as st
 from cloud_jobs import (
     BusyError, new_workspace, touch, reset_workspace,
-    prepare_uploads, run_year, read_csv, result_zip,
+    prepare_folder_uploads, run_year, read_csv, result_zip,
 )
 
 st.set_page_config(page_title='WinPM Processor', page_icon='⚡', layout='wide')
@@ -32,31 +32,32 @@ with st.sidebar:
             st.warning(str(error))
     st.caption('One processing job runs at a time on this pilot server. No Box sign-in is connected.')
 
-st.subheader('1. Upload raw reports')
-with st.expander('How to prepare your upload', expanded='dataset' not in st.session_state):
-    st.markdown('''
-- In File Explorer or Box Drive, ZIP the raw report folders for the year you want.
-- Keep month folder names such as **2026-01**, **2026-02** inside the ZIP.
-- Include the previous December when available: its final counter supplies January's opening boundary.
-- You may upload a second ZIP for that previous December. Avoid overlapping ZIP contents.
-- Excel Tabular Reports are read. Companion PDFs are retained for source checks; PDFs alone cannot supply readings.
-- Upload **raw data**, not the Windows app ZIP or previously processed reports.
-''')
-    st.caption('Pilot limits: combined uploads 200 MB; decompressed contents 300 MB; at most 250 report files.')
+st.subheader('1. Select your full raw data folder')
+with st.expander('How folder upload works', expanded='dataset' not in st.session_state):
+    st.markdown("""
+- Select the full **WinPM raw data folder**, containing all your year/month folders.
+- Keep the existing structure, for example **WinPM/2025/2025-01/** and **WinPM/2026/2026-01/**.
+- The browser uploads report files from the folder and its subfolders. No ZIP is needed.
+- The app detects available years. You select which year to process next.
+- Previous December and following January sources are used automatically when present.
+- Excel Tabular Reports supply readings. Companion PDFs are retained for source checks.
+- With Box Drive, make the source files available locally before selecting the folder.
+""")
+    st.caption('The browser transfers files to this hosted server. Large folders depend on available server memory and storage; nothing is silently truncated.')
 
 if 'dataset' not in st.session_state:
-    uploads = st.file_uploader('ZIP files containing raw report folders', type=['zip'], accept_multiple_files=True, key='raw_upload_files')
-    if st.button('Check uploaded report folders', disabled=not uploads, type='primary'):
+    uploads = st.file_uploader('Select the full raw WinPM folder', type=['xls', 'xlsx', 'pdf'], accept_multiple_files='directory', key='raw_upload_files')
+    if st.button('Check uploaded folder', disabled=not uploads, type='primary'):
         try:
-            with st.spinner('Checking archive paths and report inventory...'):
-                st.session_state['dataset'] = prepare_uploads(root, uploads)
+            with st.spinner('Checking folder paths and detecting all available years...'):
+                st.session_state['dataset'] = prepare_folder_uploads(root, uploads)
             st.rerun()
         except Exception as error:
             st.error(str(error))
     st.stop()
 
 dataset = st.session_state['dataset']
-st.success(f"Loaded {dataset['reports']} Tabular Report files. Other ZIP files ignored: {dataset['ignored']}.")
+st.success(f"Loaded {dataset['reports']} Tabular Report files. Other selected files ignored: {dataset['ignored']}.")
 with st.expander('Detected source files'):
     st.dataframe(dataset['records'], width="stretch")
 
@@ -69,7 +70,7 @@ if any(n > 1 for n in counts.values()):
     st.warning('Some month/groups have multiple Excel sources. Equal values may combine; conflicting measurements stop processing.')
 previous = f'{year - 1}-12'
 if not any(r['month'] == previous and r['extension'] in {'.xls', '.xlsx'} for r in dataset['records']):
-    st.warning('No previous-December Excel report was uploaded. January Energy may lack its opening counter; missing values are not filled.')
+    st.warning('No previous-December Excel report exists in this uploaded folder. January Energy may lack its opening counter; missing values are not filled.')
 
 log_path = root / f'processing_{year}.log'
 if st.button('Process selected year', type='primary'):

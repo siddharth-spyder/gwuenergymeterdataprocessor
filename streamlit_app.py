@@ -5,7 +5,7 @@ import streamlit as st
 from box_source import BoxSource, prepare_box_year
 from cloud_jobs import (
     BusyError, new_workspace, touch, reset_workspace,
-    prepare_folder_uploads, run_year, read_csv, result_zip,
+    prepare_year_uploads, run_year, read_csv, result_zip,
 )
 
 st.set_page_config(page_title='WinPM Processor', page_icon='⚡', layout='wide')
@@ -33,7 +33,7 @@ with st.sidebar:
             st.warning(str(error))
     st.caption('One processing job runs at a time on this pilot server. Box uses the configured application service account.')
 
-source_mode = st.radio('Source', ['Box folder', 'Upload local folder'], horizontal=True)
+source_mode = st.radio('Source', ['Upload local folder', 'Box folder'], horizontal=True)
 if source_mode == 'Box folder':
     st.subheader('1. Connect to the configured Box folder')
     st.caption('Lists folder metadata first. Report contents download directly from Box to the server only after you select a year.')
@@ -67,37 +67,31 @@ if source_mode == 'Box folder':
     st.dataframe([{k: r[k] for k in ('relative_path', 'month', 'report_type', 'issues')} for r in selected], width='stretch')
     st.caption('Processing refreshes Box metadata before fetching sources. Unchanged downloaded sources are reused within this session.')
 else:
-    st.subheader('1. Select your full raw data folder')
-    with st.expander('How folder upload works', expanded='dataset' not in st.session_state):
-        st.markdown("""
-- Select the full **WinPM raw data folder**, containing all your year/month folders.
-- Keep the existing structure, for example **WinPM/2025/2025-01/** and **WinPM/2026/2026-01/**.
-- The browser uploads report files from the folder and its subfolders. No ZIP is needed.
-- The app detects available years. You select which year to process next.
-- Previous December and following January sources are used automatically when present.
-- Excel Tabular Reports supply readings. Companion PDFs are retained for source checks.
-- With Box Drive, make the source files available locally before selecting the folder.
-    """)
-        st.caption('The browser transfers files to this hosted server. Large folders depend on available server memory and storage; nothing is silently truncated.')
-    
+    st.subheader('1. Select the reporting year folder')
+    st.caption('Choose one year, such as 2026, with its existing month subfolders. No ZIP is needed. Unrelated files are ignored.')
     if 'dataset' not in st.session_state:
-        uploads = st.file_uploader('Select the full raw WinPM folder', type=None, accept_multiple_files='directory', key='raw_upload_files')
-        if st.button('Check uploaded folder', disabled=not uploads, type='primary'):
+        year_uploads = st.file_uploader('Year folder (required)', type=None,
+            accept_multiple_files='directory', key='raw_upload_year')
+        december_uploads = st.file_uploader('Previous December folder (optional)', type=None,
+            accept_multiple_files='directory', key='raw_upload_december')
+        st.caption('Example: Year folder = 2026; previous December folder = 2025-12. Missing boundary readings are flagged and never estimated.')
+        if st.button('Check selected folders', disabled=not year_uploads, type='primary'):
             try:
-                with st.spinner('Checking folder paths and detecting all available years...'):
-                    st.session_state['dataset'] = prepare_folder_uploads(root, uploads)
+                with st.spinner('Checking the reporting year and previous December...'):
+                    st.session_state['dataset'] = prepare_year_uploads(root, year_uploads, december_uploads)
                 st.rerun()
             except Exception as error:
                 st.error(str(error))
         st.stop()
-    
     dataset = st.session_state['dataset']
-    st.success(f"Loaded {dataset['reports']} Tabular Report files. Other selected files ignored: {dataset['ignored']}.")
+    if 'reporting_year' not in dataset:
+        st.warning('Clear uploaded data and results in the sidebar, then select your year and December folders using the updated controls.')
+        st.stop()
+    year = dataset['reporting_year']
+    st.success(f"Reporting year: {year}. Loaded {dataset['reports']} Tabular Report files. Other selected files ignored: {dataset['ignored']}.")
     with st.expander('Detected source files'):
-        st.dataframe(dataset['records'], width="stretch")
-    
-    st.subheader('2. Select a year and process')
-    year = st.selectbox('Reporting year', options=dataset['years'], index=len(dataset['years']) - 1, key='cloud_year')
+        st.dataframe(dataset['records'], width='stretch')
+    st.subheader(f'2. Process reporting year {year}')
     selected = [r for r in dataset['records'] if r['year'] == year]
     counts = Counter((r['month'], r['report_type']) for r in selected if r['extension'] in {'.xls', '.xlsx'})
     st.dataframe([{'Month': m, 'Report group': g, 'Excel source versions': n} for (m, g), n in sorted(counts.items())], width="stretch")

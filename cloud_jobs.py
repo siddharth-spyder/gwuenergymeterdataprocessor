@@ -124,7 +124,8 @@ def prepare_folder_uploads(root, uploads):
                 ignored += 1
                 continue
             if rel.suffix.lower() not in {'.xls', '.xlsx', '.pdf'}:
-                raise ValueError(f'Unsupported Tabular Report type: {rel.name}')
+                ignored += 1
+                continue
             canonical = str(rel).casefold()
             if canonical in names:
                 raise ValueError(f'Duplicate uploaded path: {rel}')
@@ -166,6 +167,50 @@ def prepare_folder_uploads(root, uploads):
     finally:
         if candidate.exists():
             shutil.rmtree(candidate)
+
+
+def prepare_year_uploads(root, year_uploads, december_uploads=None):
+    """Validate the two folder selections before installing their source files."""
+    from inventory import identify_report, identify_period, excluded_folder
+
+    def periods(uploads, label):
+        found = []
+        for upload in uploads:
+            rel = safe_member(upload.name)
+            if any(excluded_folder(p) or p.startswith('.') for p in rel.parts[:-1]):
+                continue
+            if rel.name.startswith('~$') or identify_report(rel.name) is None:
+                continue
+            if rel.suffix.lower() not in {'.xls', '.xlsx', '.pdf'}:
+                continue
+            year, month, issues = identify_period(Path(str(rel)))
+            if issues:
+                raise ValueError(f"{label}: {rel}: {'; '.join(issues)}")
+            found.append((year, month, rel.suffix.lower()))
+        if not found:
+            raise ValueError(f'{label}: no dated raw Tabular Reports found. Keep month subfolders such as 2026-01.')
+        return found
+
+    year_uploads = list(year_uploads or [])
+    december_uploads = list(december_uploads or [])
+    if not year_uploads:
+        raise ValueError('Select the reporting year folder first.')
+    main = periods(year_uploads, 'Year folder')
+    years = {r[0] for r in main}
+    if len(years) != 1:
+        raise ValueError('The year folder must contain reports for one reporting year only.')
+    year = next(iter(years))
+    if not any(r[2] in {'.xls', '.xlsx'} for r in main):
+        raise ValueError('The year folder has no Excel Tabular Reports. PDFs cannot supply readings.')
+    if december_uploads:
+        boundary = periods(december_uploads, 'Previous December folder')
+        expected = f'{year - 1}-12'
+        if any(r[1] != expected for r in boundary):
+            raise ValueError(f'For reporting year {year}, the previous December folder must contain only {expected} reports.')
+    result = prepare_folder_uploads(root, year_uploads + december_uploads)
+    result['reporting_year'] = year
+    result['years'] = [year]
+    return result
 
 
 def processing_environment(root):
